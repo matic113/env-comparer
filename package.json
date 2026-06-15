@@ -1,0 +1,12 @@
+{
+  "name": "envcmp",
+  "version": "1.0.0",
+  "description": "Interactively compare two .env file contents via clipboard paste",
+  "bin": {
+    "envcmp": "./envcmp"
+  },
+  "engines": {
+    "node": ">=14"
+  },
+  "license": "MIT"
+}

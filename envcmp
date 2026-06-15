@@ -1,0 +1,324 @@
+#!/usr/bin/env node
+'use strict';
+
+const PASTE_START = '\x1b[200~';
+const PASTE_END = '\x1b[201~';
+const ENTER_PASTE_MODE = '\x1b[?2004h';
+const EXIT_PASTE_MODE = '\x1b[?2004l';
+
+let terminalConfigured = false;
+let leftover = '';
+
+function restoreTerminal() {
+  if (!terminalConfigured) return;
+  process.stdout.write(EXIT_PASTE_MODE);
+  if (process.stdin.isTTY) {
+    try { process.stdin.setRawMode(false); } catch (_) {}
+  }
+  terminalConfigured = false;
+}
+
+function parseEnv(text) {
+  const map = new Map();
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  let i = 0;
+  let pending = null;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    i++;
+
+    if (pending) {
+      pending.parts.push(line);
+      const joined = pending.parts.join('\n');
+      const closeIdx = findClosingQuote(joined, pending.quote);
+      if (closeIdx !== -1) {
+        let value = joined.slice(0, closeIdx);
+        if (pending.quote === '"') value = unescapeDouble(value);
+        map.set(pending.key, value);
+        pending = null;
+      }
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+
+    const key = line.slice(0, eqIdx).trim();
+    let value = line.slice(eqIdx + 1);
+    if (!key) continue;
+
+    if (value.startsWith('"') || value.startsWith("'")) {
+      const quote = value[0];
+      const rest = value.slice(1);
+      const closeIdx = findClosingQuote(rest, quote);
+      if (closeIdx !== -1) {
+        let v = rest.slice(0, closeIdx);
+        if (quote === '"') v = unescapeDouble(v);
+        map.set(key, v);
+      } else {
+        pending = { key, quote, parts: [rest] };
+      }
+    } else {
+      map.set(key, value.trim());
+    }
+  }
+
+  return map;
+}
+
+function findClosingQuote(s, quote) {
+  if (quote === "'") return s.indexOf("'");
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') { i++; continue; }
+    if (s[i] === '"') return i;
+  }
+  return -1;
+}
+
+function unescapeDouble(s) {
+  const map = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\' };
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\' && i + 1 < s.length && s[i + 1] in map) {
+      out += map[s[i + 1]];
+      i++;
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
+function compareEnv(mapA, mapB) {
+  const entries = [];
+  const order = [...mapA.keys(), ...[...mapB.keys()].filter(k => !mapA.has(k))];
+  let hasDifferences = false;
+
+  for (const key of order) {
+    const inA = mapA.has(key);
+    const inB = mapB.has(key);
+    if (inA && inB) {
+      if (mapA.get(key) === mapB.get(key)) {
+        entries.push({ type: 'unchanged', key, value: mapA.get(key) });
+      } else {
+        entries.push({ type: 'changed', key, oldValue: mapA.get(key), newValue: mapB.get(key) });
+        hasDifferences = true;
+      }
+    } else if (inA) {
+      entries.push({ type: 'removed', key, value: mapA.get(key) });
+      hasDifferences = true;
+    } else {
+      entries.push({ type: 'added', key, value: mapB.get(key) });
+      hasDifferences = true;
+    }
+  }
+
+  return { entries, hasDifferences };
+}
+
+function formatValue(value) {
+  if (value === undefined || value === null) return '';
+  return value.replace(/\n/g, '\\n');
+}
+
+function formatDiff(result, options) {
+  const showUnchanged = !!(options && options.showUnchanged);
+  const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
+  const wrap = (code) => (s) => useColor ? `\x1b[${code}m${s}\x1b[0m` : s;
+  const c = {
+    red: wrap(31), green: wrap(32), dim: wrap(2), cyan: wrap(36), bold: wrap(1),
+  };
+
+  const out = [];
+  out.push(c.cyan('--- env (1)'));
+  out.push(c.cyan('+++ env (2)'));
+
+  for (const e of result.entries) {
+    if (e.type === 'unchanged') {
+      if (showUnchanged) out.push(c.dim(`  ${e.key}=${formatValue(e.value)}`));
+    } else if (e.type === 'removed') {
+      out.push(c.red(`- ${e.key}=${formatValue(e.value)}`));
+    } else if (e.type === 'added') {
+      out.push(c.green(`+ ${e.key}=${formatValue(e.value)}`));
+    } else {
+      out.push(c.red(`- ${e.key}=${formatValue(e.oldValue)}`));
+      out.push(c.green(`+ ${e.key}=${formatValue(e.newValue)}`));
+    }
+  }
+
+  if (!result.hasDifferences) {
+    out.push(c.dim('  (no differences)'));
+  }
+
+  return out.join('\n');
+}
+
+function partialMarkerLength(buffer, marker) {
+  const maxLen = Math.min(buffer.length, marker.length - 1);
+  for (let len = maxLen; len > 0; len--) {
+    if (marker.startsWith(buffer.slice(buffer.length - len))) return len;
+  }
+  return 0;
+}
+
+function readPaste(prompt) {
+  return new Promise((resolve) => {
+    process.stdout.write(prompt);
+
+    const stdin = process.stdin;
+    if (stdin.isTTY) stdin.setRawMode(true);
+    stdin.setEncoding('utf8');
+    stdin.resume();
+
+    let buffer = leftover;
+    leftover = '';
+    let mode = 'detect';
+    let pasteContent = '';
+    let sentinelContent = '';
+    let sentinelLine = '';
+    let hintShown = false;
+    let done = false;
+
+    const echo = (text) => process.stdout.write(text.replace(/\n/g, '\r\n'));
+
+    const finish = (text) => {
+      if (done) return;
+      done = true;
+      leftover = buffer;
+      stdin.removeListener('data', onData);
+      resolve(text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
+    };
+
+    function processBuffer() {
+      while (!done && buffer.length > 0) {
+        if (mode === 'detect') {
+          if (buffer.startsWith(PASTE_START)) {
+            buffer = buffer.slice(PASTE_START.length);
+            mode = 'paste';
+            continue;
+          }
+          if (buffer[0] === '\x1b' && buffer.length < PASTE_START.length && PASTE_START.startsWith(buffer)) {
+            return;
+          }
+          if (buffer[0] === '\x1b' && !PASTE_START.startsWith(buffer)) {
+            buffer = buffer.slice(1);
+          }
+          mode = 'sentinel';
+          if (!hintShown) {
+            hintShown = true;
+            process.stdout.write('\r\n(unsupported terminal: paste content, then type EOF on its own line)\r\n');
+          }
+          continue;
+        }
+
+        if (mode === 'paste') {
+          const endIdx = buffer.indexOf(PASTE_END);
+          if (endIdx !== -1) {
+            const content = buffer.slice(0, endIdx);
+            echo(content);
+            pasteContent += content;
+            buffer = buffer.slice(endIdx + PASTE_END.length);
+            process.stdout.write('\r\n');
+            finish(pasteContent);
+            return;
+          }
+          const partial = partialMarkerLength(buffer, PASTE_END);
+          if (partial > 0) {
+            const safe = buffer.slice(0, buffer.length - partial);
+            if (safe.length > 0) {
+              echo(safe);
+              pasteContent += safe;
+              buffer = buffer.slice(safe.length);
+            }
+            return;
+          }
+          echo(buffer);
+          pasteContent += buffer;
+          buffer = '';
+          return;
+        }
+
+        if (mode === 'sentinel') {
+          while (buffer.length > 0) {
+            const ch = buffer[0];
+            buffer = buffer.slice(1);
+            const code = ch.charCodeAt(0);
+            if (code === 0x03) { restoreTerminal(); process.exit(130); }
+            if (code === 0x04) { process.stdout.write('\r\n'); finish(sentinelContent); return; }
+            if (ch === '\r' || ch === '\n') {
+              process.stdout.write('\r\n');
+              if (sentinelLine.trim() === 'EOF') { finish(sentinelContent); return; }
+              sentinelContent += sentinelLine + '\n';
+              sentinelLine = '';
+            } else if (code === 0x7f || code === 0x08) {
+              if (sentinelLine.length > 0) {
+                sentinelLine = sentinelLine.slice(0, -1);
+                process.stdout.write('\b \b');
+              }
+            } else if (code >= 0x20) {
+              sentinelLine += ch;
+              process.stdout.write(ch);
+            }
+          }
+          return;
+        }
+      }
+    }
+
+    function onData(chunk) {
+      buffer += chunk;
+      processBuffer();
+    }
+
+    stdin.on('data', onData);
+    processBuffer();
+  });
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const showUnchanged = argv.includes('--show-unchanged');
+  if (argv.includes('-h') || argv.includes('--help')) {
+    process.stdout.write(
+      'envcmp - compare two .env files via clipboard paste\n\n' +
+      'Usage: envcmp [--show-unchanged]\n\n' +
+      'Options:\n' +
+      '  --show-unchanged  also list keys whose values are identical\n' +
+      '  -h, --help        show this help\n\n' +
+      'You will be prompted to paste each .env in turn. Just paste and\n' +
+      "it auto-detects the end (bracketed paste). On terminals without\n" +
+      'paste detection, end each paste with a line containing only EOF.\n'
+    );
+    process.exit(0);
+  }
+
+  process.stdout.write(ENTER_PASTE_MODE);
+  terminalConfigured = true;
+
+  process.on('SIGINT', () => { restoreTerminal(); process.exit(130); });
+  process.on('SIGTERM', () => { restoreTerminal(); process.exit(143); });
+  process.on('exit', () => restoreTerminal());
+
+  const textA = await readPaste('\nPaste the first .env (just paste, it auto-detects):\n');
+  const textB = await readPaste('\nPaste the second .env (just paste, it auto-detects):\n');
+
+  restoreTerminal();
+
+  const mapA = parseEnv(textA);
+  const mapB = parseEnv(textB);
+  const result = compareEnv(mapA, mapB);
+  const output = formatDiff(result, { showUnchanged });
+
+  process.stdout.write('\n' + output + '\n');
+  process.exit(result.hasDifferences ? 1 : 0);
+}
+
+module.exports = { parseEnv, compareEnv, formatDiff };
+
+if (require.main === module) {
+  main().catch((err) => { console.error(err); restoreTerminal(); process.exit(1); });
+}
